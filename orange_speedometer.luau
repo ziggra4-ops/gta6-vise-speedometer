@@ -2,11 +2,12 @@
 -- + Top-Dial Turn Signals, Bottom Headlights / TCS (ПБС) / Wipers, Vehicle Logo Watermark
 -- Refactored into tables (~12 top-level locals, well under Luau's 200-local limit!)
 -- TCS: Real Grip/Handling + Anti-Spin Launch Assist + ESP Lateral Damping (J to toggle)
--- GTA VI 1.0.2.1 / VISE Luau
+-- GTA VI 1.0.2.1 / VISE Luau | v0.5.1
 -- Hotkeys:
 --   J          (0x4A) = toggle TCS (ПБС)
 --   K          (0x4B) = toggle ABS
---   F9         (0x78) = toggle HUD
+--   L          (0x4C) = toggle HUD
+--   Shift + L  (0x10 + 0x4C) = toggle KM/H / MPH
 --   Shift + + / Shift + Num + (0x10 + 0xBB / 0x6B) = toggle debug readout
 --   F11        (0x7A) = save baseline snapshot for CHG: diff
 
@@ -120,15 +121,42 @@ local CFG = {
 	wiper_sig_override = "h->b",
 
 	hide_in_pause = true,
+	hide_in_cinematic = true,
+	hide_in_workshops = true,
+	hide_in_radio_wheel = true,
+	hide_in_phone = false,
+	workshop_hide_max_kmh = 30.0,
+	workshop_resume_ms = 550,
 	camera_resume_ms = 350,
-	sample_stale_ms = 400,
+	sample_stale_ms = 220,
 
-	-- Гарячі клавіші (відладка тепер на Shift + +!)
-	toggle_key       = 0x78, -- F9
+	-- Гарячі клавіші (L — приховати/показати спідометр; Shift + L — KM/H / MPH; відладка на Shift + +!)
+	toggle_key       = 0x4C, -- L
+	unit_key         = 0x4C, -- L (разом із unit_mod_vk = Shift)
+	unit_mod_vk      = 0x10, -- Shift
+	use_mph_default  = false, -- false = KM/H, true = MPH (перемикається Shift + L та зберігається в vise.storage)
 	debug_key        = 0xBB, -- + (= / +)
 	debug_key_numpad = 0x6B, -- Numpad +
 	debug_mod_vk     = 0x10, -- Shift
 	snapshot_key     = 0x7A, -- F11
+
+	-- Координати майстерень / тюнінг-гаражів GTA VI 1.0.2.1 (резерв, якщо не прийшла подія vo-tacho:shop-open)
+	workshop_markers = {
+		{ -6628.4, -126.3, 7.1 }, -- Capri Classic
+		{ -871.4, 973.8, 2.4 },   -- Rideout Customs
+		{ -1155.3, -127.2, 1.3 }, -- Euroform Automotive
+		{ -6434.1, 2601.5, 16.7 },-- Whisler Motorsport
+		{ -6406.7, 2783.9, 9.7 }, -- Dirt Merchants
+		{ -5520.2, 6951.9, 4.6 }, -- Ledford Motorcycle Workshop
+		{ -3087.8, -6609.7, 3.3 },-- Coastal Auto Care
+		{ -1842.5, 5653.4, 27.0 },-- One-Eyed Willie's
+		{ -6301.0, 4232.4, 22.8 },-- Wasteland Off-Road
+		{ -2248.2, 290.6, 3.4 },  -- Lowballers Customs
+		{ -1605.2, 388.2, 3.4 },  -- Vice Auto Customs
+		{ -2066.0, -2111.0, 4.4 },-- Two Wheel Fury Motorsports
+		{ -398.6, 1689.1, 2.6 },  -- Vice Vinyl
+		{ -251.8, 1956.5, 3.1 },  -- Stockyard Speedshop
+	},
 
 	font_candidates = {
 		"fonts/gta_font.ttf",
@@ -205,10 +233,21 @@ local BUF = {
 
 local ST = {
 	enabled = true,
+	use_mph = CFG.use_mph_default,
 	debug = false,
 	show = false,
 	hidden = false,
+	last_hb_hidden = nil,
+	last_hb_enabled = nil,
 	cam_hide_until = 0,
+	shop_hide_until = 0,
+	shop_open = false,
+	shop_at = nil,
+	radio_open = false,
+	radio_at = nil,
+	phone_at = nil,
+	workshop_veh = nil,
+	dbg_hide = "none",
 	last_ms = 0,
 
 	veh = nil,
@@ -307,6 +346,17 @@ local ST = {
 	dbg_lf = "?", dbg_diff = "(F11 w/ blinkers OFF)", dbg_rain = -1.0, dbg_pad = "?", dbg_tr = "?",
 	base = nil,
 }
+
+do
+	if vise.storage and type(vise.storage.get) == "function" then
+		local ok, saved = pcall(vise.storage.get, "speed_unit")
+		if ok and saved == "mph" then
+			ST.use_mph = true
+		elseif ok and saved == "kmh" then
+			ST.use_mph = false
+		end
+	end
+end
 
 local PROBE = {
 	-- У GTA VI 1.0.2.1 реальні оберти двигуна повертає VEHICLE::GET_VEHICLE_ENVEFF_SCALE (rad/s * 9.549296 = RPM)
@@ -1477,13 +1527,51 @@ function FN.is_allowed(veh)
 	return true, m, vc, "fallback"
 end
 
-function FN.is_hidden()
+function FN.near_workshop(veh)
+	if not CFG.hide_in_workshops or veh == nil then
+		ST.workshop_veh = nil
+		return false
+	end
+	local ok, x, y, z = pcall(vise.native.call, "ENTITY::GET_ENTITY_COORDS", "h,b->v3", veh, true)
+	if not ok or type(x) ~= "number" or type(y) ~= "number" or type(z) ~= "number" then
+		return false
+	end
+	local radius = (ST.workshop_veh == veh) and 28.0 or 20.0
+	local r2 = radius * radius
+	for _, m in ipairs(CFG.workshop_markers) do
+		local dx, dy = x - m[1], y - m[2]
+		if math.abs(z - m[3]) <= 7.0 and (dx * dx + dy * dy) <= r2 then
+			ST.workshop_veh = veh
+			return true
+		end
+	end
+	ST.workshop_veh = nil
+	return false
+end
+
+function FN.is_hidden(now)
 	local fl = FN.val("MISC::_GET_PAUSE_STATE_FLAGS", "->u32")
-	if type(fl) == "number" and fl % 8 ~= 0 then return true end
-	if FN.val("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b") == true then return true end
-	if FN.val("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b") == true then return true end
-	if FN.val("CAMERA::IS_GAMEPLAY_CAM_RENDERING", "->b") == false then return true end
-	if FN.val("CAMERA::IS_SCREEN_FADED_IN", "->b") == false then return true end
+	if type(fl) == "number" and fl % 8 ~= 0 then ST.dbg_hide = string.format("pause(0x%X)", fl); return true end
+	if FN.val("STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS", "->b") == true then ST.dbg_hide = "switch"; return true end
+	if FN.val("ANIMSCENE::_IS_CUTSCENE_PLAYING", "->b") == true then ST.dbg_hide = "cutscene"; return true end
+	if FN.val("CAMERA::IS_GAMEPLAY_CAM_RENDERING", "->b") == false then ST.dbg_hide = "no_gameplay_cam"; return true end
+	if CFG.hide_in_cinematic then
+		if FN.val("CAMERA::IS_CINEMATIC_CAM_RENDERING", "->b") == true then ST.dbg_hide = "cinematic_cam"; return true end
+		if FN.val("CAMERA::IS_CINEMATIC_IDLE_CAM_RENDERING", "->b") == true then ST.dbg_hide = "idle_cam"; return true end
+	end
+	if FN.val("CAMERA::IS_SCREEN_FADED_IN", "->b") == false then ST.dbg_hide = "not_faded_in"; return true end
+	if FN.val("CAMERA::IS_SCREEN_FADED_OUT", "->b") == true then ST.dbg_hide = "faded_out"; return true end
+	if FN.val("CAMERA::IS_SCREEN_FADING_OUT", "->b") == true then ST.dbg_hide = "fading_out"; return true end
+	if ST.shop_open and ST.shop_at ~= nil and (now - ST.shop_at <= 600) then
+		ST.dbg_hide = "shop_event"; return true
+	end
+	if CFG.hide_in_radio_wheel and ST.radio_open and ST.radio_at ~= nil and (now - ST.radio_at <= 500) then
+		ST.dbg_hide = "radio_wheel"; return true
+	end
+	if CFG.hide_in_phone and ST.phone_at ~= nil and (now - ST.phone_at <= 450) then
+		ST.dbg_hide = "phone"; return true
+	end
+	ST.dbg_hide = string.format("ok(fl=%s)", tostring(fl))
 	return false
 end
 
@@ -1696,22 +1784,45 @@ if vise.events and type(vise.events.on) == "function" then
 	pcall(vise.events.on, "speedo:lights", function(l, h) ST.evt_ll, ST.evt_lh, ST.evt_la = (l == true), (h == true), vise.perf.now_ms() end)
 	pcall(vise.events.on, "speedo:indicators", function(l, r) ST.evt_il, ST.evt_ir, ST.evt_ia = (l == true), (r == true), vise.perf.now_ms() end)
 	pcall(vise.events.on, "speedo:wipers", function(o) ST.evt_wo, ST.evt_wa = (o == true), vise.perf.now_ms() end)
+	pcall(vise.events.on, "vo-tacho:shop-open", function(open)
+		local t = vise.perf.now_ms()
+		ST.shop_open = (open == true)
+		ST.shop_at = (type(open) == "boolean") and t or nil
+		if open == true then ST.shop_hide_until = t + CFG.workshop_resume_ms end
+	end)
+	pcall(vise.events.on, "vo-tacho:radio-open", function(open)
+		ST.radio_open = (open == true)
+		ST.radio_at = (type(open) == "boolean") and vise.perf.now_ms() or nil
+	end)
+	pcall(vise.events.on, "vo-tacho:phone-visible", function(vis)
+		if vis == true then ST.phone_at = vise.perf.now_ms() end
+	end)
 end
 
 vise.on_tick(function(dt)
 	local now = (vise.perf and type(vise.perf.now_ms) == "function") and vise.perf.now_ms() or (ST.pulse_t * 1000.0)
-	local pTog    = FN.key_pressed(CFG.toggle_key, "F9")
-	local pDbgEq  = FN.key_pressed(CFG.debug_key, "EQUALS")
-	local pDbgNum = FN.key_pressed(CFG.debug_key_numpad, "ADD")
-	local shift_d = FN.key_down(CFG.debug_mod_vk) or FN.key_down(0xA0) or FN.key_down(0xA1)
-	local pDbg    = (pDbgEq or pDbgNum) and shift_d
-	local pSnap   = FN.key_pressed(CFG.snapshot_key, "F11")
-	local pTcs    = FN.key_pressed(CFG.tcs_key, "J")
-	local pAbs    = FN.key_pressed(CFG.abs_key, "K")
+	local pTogRaw    = FN.key_pressed(CFG.toggle_key, "L")
+	local pDbgEq     = FN.key_pressed(CFG.debug_key, "EQUALS")
+	local pDbgNum    = FN.key_pressed(CFG.debug_key_numpad, "ADD")
+	local shift_d    = FN.key_down(CFG.debug_mod_vk) or FN.key_down(0xA0) or FN.key_down(0xA1)
+	local unit_mod_d = (CFG.unit_mod_vk == CFG.debug_mod_vk) and shift_d or FN.key_down(CFG.unit_mod_vk)
+	local pUnitRaw   = (CFG.unit_key == CFG.toggle_key) and pTogRaw or FN.key_pressed(CFG.unit_key, "L")
+	local pUnit      = pUnitRaw and unit_mod_d
+	local pTog       = pTogRaw and not (CFG.unit_key == CFG.toggle_key and unit_mod_d)
+	local pDbg       = (pDbgEq or pDbgNum) and shift_d
+	local pSnap      = FN.key_pressed(CFG.snapshot_key, "F11")
+	local pTcs       = FN.key_pressed(CFG.tcs_key, "J")
+	local pAbs       = FN.key_pressed(CFG.abs_key, "K")
 	local pL, pR, srcL, srcR = false, false, nil, nil
 	if CFG.show_turn_signals and CFG.sync_native_blinkers then
 		pL, srcL = FN.blinker_list_pressed(CFG.kb_ind_left_keys, "bl_last_l", now)
 		pR, srcR = FN.blinker_list_pressed(CFG.kb_ind_right_keys, "bl_last_r", now)
+	end
+	if pUnit then
+		ST.use_mph = not ST.use_mph
+		if vise.storage and type(vise.storage.set) == "function" then
+			pcall(vise.storage.set, "speed_unit", ST.use_mph and "mph" or "kmh")
+		end
 	end
 	if pTog then ST.enabled = not ST.enabled end
 	if pDbg then ST.debug = not ST.debug; ST.scan_t = 1.0 end
@@ -1738,10 +1849,41 @@ vise.on_tick(function(dt)
 		})
 	end
 
-	if not ST.enabled or not vise.native.available() then ST.show = false; return end
+	if not ST.enabled or not vise.native.available() then
+		ST.show = false
+		if ST.last_hb_enabled ~= ST.enabled and vise.events and type(vise.events.emit) == "function" then
+			ST.last_hb_enabled = ST.enabled
+			ST.hb_t = 0
+			pcall(vise.events.emit, "orange_speedometer:heartbeat", {
+				enabled = ST.enabled, hidden = ST.hidden,
+				size = CFG.size, margin_right = CFG.margin_right, margin_bottom = CFG.margin_bottom,
+				cx = GEO.cx, cy = GEO.cy, r_arc = GEO.r_arc, r_dot = GEO.r_dot,
+				alpha_main = CFG.alpha_main, font_path = FONT.path,
+			})
+		end
+		return
+	end
 	if CFG.hide_in_pause then
-		if FN.is_hidden() then ST.hidden = true; ST.cam_hide_until = now + CFG.camera_resume_ms; ST.show = false; return end
-		if now < ST.cam_hide_until then ST.hidden = true; ST.show = false; return end
+		if FN.is_hidden(now) then
+			ST.hidden = true; ST.cam_hide_until = now + CFG.camera_resume_ms; ST.show = false
+			if ST.last_hb_hidden ~= true and vise.events and type(vise.events.emit) == "function" then
+				ST.last_hb_hidden = true
+				ST.hb_t = 0
+				pcall(vise.events.emit, "orange_speedometer:heartbeat", {
+					enabled = ST.enabled, hidden = true,
+					size = CFG.size, margin_right = CFG.margin_right, margin_bottom = CFG.margin_bottom,
+					cx = GEO.cx, cy = GEO.cy, r_arc = GEO.r_arc, r_dot = GEO.r_dot,
+					alpha_main = CFG.alpha_main, font_path = FONT.path,
+				})
+			end
+			return
+		end
+		if now < ST.cam_hide_until or now < ST.shop_hide_until then ST.hidden = true; ST.show = false; return end
+	end
+	if ST.last_hb_hidden ~= false or ST.last_hb_enabled ~= ST.enabled then
+		ST.last_hb_hidden = false
+		ST.last_hb_enabled = ST.enabled
+		ST.hb_t = 1.0
 	end
 	ST.hidden = false
 
@@ -1799,6 +1941,23 @@ vise.on_tick(function(dt)
 
 	local mps = FN.val("ENTITY::GET_ENTITY_SPEED", "h->f32", veh)
 	if FN.nonneg(mps) then ST.prev_spd = ST.spd; ST.spd = mps * 3.6 end
+	if CFG.hide_in_pause and CFG.hide_in_workshops and ST.spd <= CFG.workshop_hide_max_kmh and FN.near_workshop(veh) then
+		ST.shop_hide_until = now + CFG.workshop_resume_ms
+		ST.hidden = true
+		ST.show = false
+		ST.dbg_hide = "workshop_zone"
+		if ST.last_hb_hidden ~= true and vise.events and type(vise.events.emit) == "function" then
+			ST.last_hb_hidden = true
+			ST.hb_t = 0
+			pcall(vise.events.emit, "orange_speedometer:heartbeat", {
+				enabled = ST.enabled, hidden = true,
+				size = CFG.size, margin_right = CFG.margin_right, margin_bottom = CFG.margin_bottom,
+				cx = GEO.cx, cy = GEO.cy, r_arc = GEO.r_arc, r_dot = GEO.r_dot,
+				alpha_main = CFG.alpha_main, font_path = FONT.path,
+			})
+		end
+		return
+	end
 	local acc_k = (ST.spd - ST.prev_spd) / sdt
 
 	if CFG.show_turn_signals then
@@ -1946,7 +2105,8 @@ vise.ui.on_hud(function()
 	-- 6. Велика швидкість
 	local bx, bw, by, bh = GEO.S * 0.49, GEO.S * 0.50, GEO.S * 0.59, GEO.S * 0.26
 	local bcx = bx + bw * 0.5
-	local si = math.floor(ST.spd + 0.5)
+	local disp_spd = ST.use_mph and (ST.spd * 0.62137119) or ST.spd
+	local si = math.floor(disp_spd + 0.5)
 	local scol = (CFG.speed_redzone_tint and in_red) and COL.red or COL.white
 	if FONT.speed ~= nil then
 		local sw, sh, uf = FN.measure(tostring(si), FONT.speed)
@@ -1955,7 +2115,7 @@ vise.ui.on_hud(function()
 	else
 		FN.draw_vec_spd(bcx, by, bw, bh, si, scol)
 	end
-	FN.ctext(bcx, by + bh + GEO.S * 0.042, "KM/H", COL.white, FONT.unit, 1.3)
+	FN.ctext(bcx, by + bh + GEO.S * 0.042, ST.use_mph and "MPH" or "KM/H", COL.white, FONT.unit, 1.3)
 
 	-- 7. Нижня панель: Фари | ABS | ПБС (TCS) | Двірники
 	if CFG.show_status_icons then
@@ -1971,12 +2131,12 @@ vise.ui.on_hud(function()
 	-- 8. Дебаг (Shift + +)
 	if ST.debug then
 		local fd = ST.fuel_ok and string.format("%.1f/%.1fL", ST.fuel_lvl, ST.fuel_cap) or "NO_TANK"
-		FN.text(-220, -82, string.format("cls=%d vmax=%.0f rpm=%.2fk/%s fuel=%s", ST.cls, ST.prof.vmax_kmh, ST.rpm, ST.rpm_src, fd), COL.dim, FONT.unit, 1.0)
+		FN.text(-220, -82, string.format("cls=%d vmax=%.0f rpm=%.2fk/%s fuel=%s unit=%s", ST.cls, ST.prof.vmax_kmh, ST.rpm, ST.rpm_src, fd, ST.use_mph and "MPH" or "KM/H"), COL.dim, FONT.unit, 1.0)
 		FN.text(-220, -66, string.format("tcs=%s abs=%s tr=%s", ST.tcs_str, ST.abs_str, ST.dbg_tr), COL.dim, FONT.unit, 1.0)
 		FN.text(-220, -50, string.format("hl=%d(%d,%d) ls=%d(%d,%d) -> L=%s H=%s (%s)", ST.dbg_hl_ret, ST.dbg_hl, ST.dbg_hl_b2, ST.dbg_ls_ret, ST.dbg_ls, ST.dbg_ls_b2, ST.lts_low and "T" or "F", ST.lts_high and "T" or "F", ST.lts_src), COL.dim, FONT.unit, 1.0)
 		FN.text(-220, -34, string.format("pad=%s ind=%d(%s) wpr=%s(%s,rain=%.2f) lfu=%s lf=%s", ST.dbg_pad, ST.ind_mask, ST.ind_src, ST.wpr_on and "ON" or "OFF", ST.wpr_src, ST.dbg_rain, ST.dbg_lfu, ST.dbg_lf), COL.dim, FONT.unit, 1.0)
-		FN.text(-220, -18, string.format("mdl=%s hash=%s logo=%s | CHG: %s", ST.mdl_slug ~= "" and ST.mdl_slug or "-", ST.mdl_hash, ST.logo_path or "none", ST.dbg_diff), COL.amber, FONT.unit, 1.0)
+		FN.text(-220, -18, string.format("mdl=%s hash=%s logo=%s | hide=%s | CHG: %s", ST.mdl_slug ~= "" and ST.mdl_slug or "-", ST.mdl_hash, ST.logo_path or "none", ST.dbg_hide, ST.dbg_diff), COL.amber, FONT.unit, 1.0)
 	end
 end)
 
-vise.log("[orange_speedometer] Loaded OK | TCS(J)+ABS(K)=handling+ESP | wipers=rain | blinkers=edge_vk | debug=Shift+ | font=" .. tostring(FONT.path or "vector_fallback"))
+vise.log("[orange_speedometer] v0.5.1 Loaded OK | toggle=L | unit=Shift+L (" .. (ST.use_mph and "MPH" or "KM/H") .. ") | TCS(J)+ABS(K)=handling+ESP | wipers=rain | blinkers=edge_vk | debug=Shift+ | font=" .. tostring(FONT.path or "vector_fallback"))
